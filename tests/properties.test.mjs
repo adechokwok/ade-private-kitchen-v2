@@ -22,7 +22,7 @@ async function loadTs(relPath) {
   } catch {
     const ts = (await import("typescript")).default;
     const source = await readFile(url, "utf8");
-    const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+    const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
     return await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
   }
 }
