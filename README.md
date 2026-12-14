@@ -89,16 +89,94 @@ pnpm test         # 完整生产构建 + 全部 47 项自动化测试（含属�
 
 两套版本完全兼容同一套 `/data`（SQLite + 照片）与 `/backups` 宿主机持久化目录，随时可无缝切换或回退。
 
-### 腾讯云轻量服务器部署
+### 腾讯云轻量服务器部署（SSH 源码构建 · 新旧版本双目录隔离）
 
-使用 [compose.cloud.yaml](compose.cloud.yaml)：
+腾讯云服务器采用独立目录 `~/ade-private-kitchen-v2` 与独立脚本 `~/update-ade-v2.sh`，与旧版 `~/ade-private-kitchen`、`~/update-ade.sh` 及旧镜像 `ade-private-kitchen:latest` 完全隔离，共用宿主机 `/data` 数据盘与 `~/ade-kitchen.env` 配置。
+
+#### 1. 首次初始化（仅执行一次）
 
 ```bash
-docker compose -f compose.cloud.yaml pull
-docker compose -f compose.cloud.yaml up -d
+# 克隆 v2 新仓库到独立目录（若 SSH 无权限可改用 https://github.com/adechokwok/ade-private-kitchen-v2.git）
+git clone git@github.com:adechokwok/ade-private-kitchen-v2.git ~/ade-private-kitchen-v2
+
+# 创建新版专用更新脚本 ~/update-ade-v2.sh
+cat << 'EOF' > ~/update-ade-v2.sh
+#!/bin/bash
+set -e
+cd ~/ade-private-kitchen-v2 || { echo "v2 项目目录不存在"; exit 1; }
+
+if ! git diff --quiet Dockerfile; then
+    echo "检测到 Dockerfile 有本地改动，自动重置后拉取..."
+    git checkout -- Dockerfile
+fi
+
+git fetch origin main && git reset --hard origin/main
+
+echo "应用 Dockerfile 腾讯云镜像源补丁..."
+python3 << 'PYEOF'
+import re
+s = open("Dockerfile", "r", encoding="utf-8").read()
+s = s.replace("https://mirrors.tencent.com", "http://mirrors.tencent.com")
+s = re.sub(
+    r'(?<!\w)apt-get update\b',
+    "sed -i 's|https\\\\?://deb.debian.org|http://mirrors.tencent.com|g' /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/debian-security.sources 2>/dev/null || true \\\n    && apt-get update",
+    s
+)
+def ensure_build_tools(m):
+    pkgs = m.group(1).strip()
+    for p in ('python3', 'python-is-python3', 'make', 'g++'):
+        if p not in pkgs:
+            pkgs += ' ' + p
+    return 'apt-get install -y --no-install-recommends ' + pkgs + ' '
+s = re.sub(r'apt-get install -y --no-install-recommends\s+([^\\&\n]+)', ensure_build_tools, s)
+with open("Dockerfile", "w", encoding="utf-8") as f:
+    f.write(s)
+print("已写入腾讯云 HTTP 源补丁并确保编译工具链")
+PYEOF
+
+echo "构建 v2 镜像..."
+docker build -t ade-private-kitchen-v2:latest .
+
+echo "切换并重建容器（复用 ~/ade-kitchen.env 与 /data 数据盘）..."
+docker stop ade-kitchen 2>/dev/null || true
+docker rm ade-kitchen 2>/dev/null || true
+docker run -d --name ade-kitchen \
+  --restart unless-stopped \
+  --env-file ~/ade-kitchen.env \
+  -p 3000:3000 \
+  -v /data:/data \
+  ade-private-kitchen-v2:latest
+
+echo "等待服务就绪（最多 60 秒）..."
+for i in $(seq 1 30); do
+  sleep 2
+  code=$(curl -sS -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/ 2>/dev/null || echo "000")
+  echo "尝试 $i/30: HTTP $code"
+  if [ "$code" = "200" ]; then
+    echo "v2 服务就绪！"
+    break
+  fi
+done
+
+docker ps
+EOF
+chmod +x ~/update-ade-v2.sh
 ```
 
-> 如需回退到旧版仓库镜像，仅需将 compose 中的镜像名切回 `ghcr.io/adechokwok/ade-private-kitchen:latest` 并重新 `up -d`，所有菜谱、订单与照片均完好保留。
+#### 2. 日常更新新版
+
+```bash
+bash ~/update-ade-v2.sh
+```
+
+#### 3. 应急秒级回滚到旧版（3 秒无损切回）
+
+```bash
+docker stop ade-kitchen && docker rm ade-kitchen
+docker run -d --name ade-kitchen --restart unless-stopped --env-file ~/ade-kitchen.env -p 3000:3000 -v /data:/data ade-private-kitchen:latest
+```
+
+> 若使用 Docker Compose 直接拉取 GHCR 预构建镜像，也可使用 [compose.cloud.yaml](compose.cloud.yaml)（`docker compose -f compose.cloud.yaml pull && docker compose -f compose.cloud.yaml up -d`）。
 
 ### 极空间 Z4Pro 部署
 
